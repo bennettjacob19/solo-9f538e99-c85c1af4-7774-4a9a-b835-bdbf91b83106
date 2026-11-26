@@ -21,6 +21,12 @@ from flask import (
     url_for,
 )
 
+from .budget import (
+    MAX_HANDLE_LIMIT,
+    MAX_PREFETCH,
+    MIN_HANDLE_LIMIT,
+    BudgetedReader,
+)
 from .geometry import MAX_SHARDS
 from .serving import (
     ServeStats,
@@ -129,15 +135,14 @@ def _unpin_once(repo: Repo, release_id: int):
     return unpin
 
 
-def _stream_file(fh):
-    try:
-        while True:
-            block = fh.read(64 * 1024)
-            if not block:
-                break
-            yield block
-    finally:
-        fh.close()
+def _stream_file(reader: BudgetedReader):
+    # The reader closes its handle after every prefetch, so a paused response
+    # holds no file handle; only the in-memory prefetch buffer remains.
+    while True:
+        block = reader.read(64 * 1024)
+        if not block:
+            break
+        yield block
 
 
 def _product_headers(release, status: int, start: int, length: int) -> dict:
@@ -262,9 +267,14 @@ def create_app(repo: Repo, *, simulate_write_failure: bool = False) -> Flask:
     def shard_body(number: int):
         for shard in repo.staged_shards():
             if shard.number == number:
-                fh = open(repo.body_path_for(shard.body_id), "rb")
+                reader = BudgetedReader(
+                    repo.budget,
+                    repo.body_path_for(shard.body_id),
+                    shard.body_id,
+                    size=shard.size,
+                )
                 response = Response(
-                    _stream_file(fh),
+                    _stream_file(reader),
                     mimetype="application/octet-stream",
                     headers={
                         "Content-Length": str(shard.size),
@@ -274,7 +284,6 @@ def create_app(repo: Repo, *, simulate_write_failure: bool = False) -> Flask:
                         ),
                     },
                 )
-                response.call_on_close(fh.close)
                 return response
         abort(404)
 
@@ -305,6 +314,10 @@ def create_app(repo: Repo, *, simulate_write_failure: bool = False) -> Flask:
             "attempts": repo.recent_attempts(6),
             "prefill": repo.manifest_prefill(),
             "max_shards": MAX_SHARDS,
+            "handles": repo.budget.snapshot(),
+            "min_handle_limit": MIN_HANDLE_LIMIT,
+            "max_handle_limit": MAX_HANDLE_LIMIT,
+            "max_prefetch": MAX_PREFETCH,
             "product_url": url_for("download", name=STABLE_NAME)
             if active is not None
             else None,
@@ -411,6 +424,43 @@ def create_app(repo: Repo, *, simulate_write_failure: bool = False) -> Flask:
             )
         )
 
+    @app.post("/handles")
+    def set_handles():
+        raw = request.form.get("limit", "").strip()
+        try:
+            limit = int(raw, 10)
+        except ValueError:
+            return redirect(url_for("index", err="句柄上限必须是整数"))
+        try:
+            snapshot = repo.set_handle_limit(limit)
+        except ValueError as exc:
+            return redirect(url_for("index", err=str(exc)))
+        return redirect(
+            url_for(
+                "index",
+                msg=f"正文读取句柄上限已改为 {snapshot['limit']}，"
+                f"当前实际占用 {snapshot['in_use']}",
+            )
+        )
+
+    @app.post("/api/handles")
+    def api_set_handles():
+        payload = request.get_json(silent=True) or request.form
+        raw = str(payload.get("limit", "")).strip()
+        try:
+            limit = int(raw, 10)
+        except ValueError:
+            return jsonify({"error": "句柄上限必须是整数"}), 400
+        try:
+            snapshot = repo.set_handle_limit(limit)
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        return jsonify(snapshot)
+
+    @app.get("/api/handles")
+    def api_handles():
+        return jsonify(repo.handle_state())
+
     # --------------------------------------------------------------- trial
     def _loopback_range_trial(path: str, start: int, length: int, token: str):
         """Issue a genuine HTTP Range request against a loopback listener.
@@ -472,9 +522,11 @@ def create_app(repo: Repo, *, simulate_write_failure: bool = False) -> Flask:
                 url_for("index", err=f"试取区间无效，成品共 {active.total_size} 字节")
             )
         token = uuid.uuid4().hex
+        before_opens = repo.budget.total_opens
         status, headers, received, http_digest, stats = _loopback_range_trial(
             url_for("download", name=STABLE_NAME), start, length, token
         )
+        after_opens = repo.budget.total_opens
         # The trial always sends a Range header, so a successful response is
         # 206 Partial Content even when the range covers the whole product.
         expected_status = 206
@@ -533,6 +585,9 @@ def create_app(repo: Repo, *, simulate_write_failure: bool = False) -> Flask:
             "start": start,
             "length": length,
             "body_files_opened": stats.body_files_opened if stats else None,
+            "body_opens": stats.body_opens if stats else None,
+            "budget_opens_delta": after_opens - before_opens,
+            "budget_limit": repo.budget.limit,
             "planned_opens": planned_opens,
             "release_id": pinned.id,
             "release_new_write_bytes": pinned.new_write_bytes,
@@ -574,6 +629,7 @@ def create_app(repo: Repo, *, simulate_write_failure: bool = False) -> Flask:
                     for s in repo.staged_shards()
                 ],
                 "stats": repo.stats(),
+                "handles": repo.handle_state(),
             }
         )
 

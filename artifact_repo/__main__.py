@@ -11,6 +11,8 @@ from .web import create_app
 
 log = logging.getLogger("artifact_repo")
 
+DEFAULT_HANDLE_LIMIT = 32
+
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="本地制品库（分片上传 + 区间友好发布）")
@@ -35,6 +37,14 @@ def main() -> None:
         default=os.environ.get("ARTIFACT_SIMULATE_WRITE_FAILURE") == "1",
         help="让每次出版的合并写盘在写完一半时失败（演练回滚）",
     )
+    parser.add_argument(
+        "--handle-limit",
+        type=int,
+        default=int(os.environ.get("ARTIFACT_HANDLE_LIMIT", DEFAULT_HANDLE_LIMIT)),
+        help=(
+            "进程级正文读取句柄上限（默认 32；运行时可在网页调低/调高）"
+        ),
+    )
     parser.add_argument("--debug", action="store_true")
     args = parser.parse_args()
 
@@ -42,7 +52,7 @@ def main() -> None:
         level=logging.DEBUG if args.debug else logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
-    repo = Repo(args.data_dir)
+    repo = Repo(args.data_dir, handle_limit=args.handle_limit)
     app = create_app(repo, simulate_write_failure=args.simulate_write_failure)
 
     server = args.server

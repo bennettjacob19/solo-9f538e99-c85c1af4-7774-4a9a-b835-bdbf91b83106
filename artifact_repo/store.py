@@ -38,6 +38,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import BinaryIO, Iterable, Sequence
 
+from .budget import DEFAULT_HANDLE_LIMIT, BudgetedReader, HandleBudget
 from .geometry import (
     HotRange,
     ManifestEntry,
@@ -190,7 +191,13 @@ def _parse_hot_text(text: str, total_size: int) -> list[HotRange]:
 
 
 class Repo:
-    def __init__(self, data_dir: str, *, chunk_size: int = CHUNK):
+    def __init__(
+        self,
+        data_dir: str,
+        *,
+        chunk_size: int = CHUNK,
+        handle_limit: int = DEFAULT_HANDLE_LIMIT,
+    ):
         self.data_dir = os.path.abspath(data_dir)
         self.body_dir = os.path.join(self.data_dir, "bodies")
         self.tmp_dir = os.path.join(self.data_dir, "tmp")
@@ -198,6 +205,9 @@ class Repo:
         self.chunk_size = chunk_size
         self._lock = threading.RLock()
         self._publish_lock = threading.Lock()
+        # One process-wide cap shared by product/shard/trial downloads, publish
+        # verification and merged-body construction.
+        self.budget = HandleBudget(handle_limit)
         os.makedirs(self.body_dir, exist_ok=True)
         os.makedirs(self.tmp_dir, exist_ok=True)
         self._init_db()
@@ -723,27 +733,29 @@ class Repo:
     def _read_file_digest_with_sink(
         self, path: str, sink: "hashlib._Hash"
     ) -> tuple[int, str]:
+        body_id = self.body_id_for_path(path)
         hasher = hashlib.sha256()
         size = 0
-        with open(path, "rb") as fh:
-            while True:
-                chunk = fh.read(self.chunk_size)
-                if not chunk:
-                    break
-                hasher.update(chunk)
-                sink.update(chunk)
-                size += len(chunk)
+        reader = BudgetedReader(self.budget, path, body_id, size=os.path.getsize(path))
+        while True:
+            chunk = reader.read(self.chunk_size)
+            if not chunk:
+                break
+            hasher.update(chunk)
+            sink.update(chunk)
+            size += len(chunk)
         return size, hasher.hexdigest()
 
     def _feed_file(self, path: str, hasher: "hashlib._Hash") -> int:
+        body_id = self.body_id_for_path(path)
         size = 0
-        with open(path, "rb") as fh:
-            while True:
-                chunk = fh.read(self.chunk_size)
-                if not chunk:
-                    break
-                hasher.update(chunk)
-                size += len(chunk)
+        reader = BudgetedReader(self.budget, path, body_id, size=os.path.getsize(path))
+        while True:
+            chunk = reader.read(self.chunk_size)
+            if not chunk:
+                break
+            hasher.update(chunk)
+            size += len(chunk)
         return size
 
     def _write_merged_body(
@@ -767,20 +779,23 @@ class Repo:
             with open(tmp_path, "wb") as out:
                 for number in numbers:
                     shard = shards[number]
-                    with open(self._body_path(shard.rel_path), "rb") as src:
-                        while True:
-                            chunk = src.read(self.chunk_size)
-                            if not chunk:
-                                break
-                            out.write(chunk)
-                            hasher.update(chunk)
-                            written += len(chunk)
-                            if simulate_failure and written >= failure_after:
-                                raise OSError(
-                                    "simulated disk write failure while merging "
-                                    f"shards {numbers[0]}..{numbers[-1]} "
-                                    f"(after {written} of {expected} bytes)"
-                                )
+                    src_path = self._body_path(shard.rel_path)
+                    reader = BudgetedReader(
+                        self.budget, src_path, shard.body_id, size=shard.size
+                    )
+                    while True:
+                        chunk = reader.read(self.chunk_size)
+                        if not chunk:
+                            break
+                        out.write(chunk)
+                        hasher.update(chunk)
+                        written += len(chunk)
+                        if simulate_failure and written >= failure_after:
+                            raise OSError(
+                                "simulated disk write failure while merging "
+                                f"shards {numbers[0]}..{numbers[-1]} "
+                                f"(after {written} of {expected} bytes)"
+                            )
                 out.flush()
                 os.fsync(out.fileno())
             os.replace(tmp_path, final_path)
@@ -983,6 +998,12 @@ class Repo:
 
     def _unlink_paths(self, paths: Iterable[str]) -> None:
         for rel_path in paths:
+            # A reclaimed body must not keep a handle (or a quota slot): revoke
+            # any permit still open on it before the file goes away.
+            try:
+                self.budget.invalidate_body(self.body_id_for_path(rel_path))
+            except Exception:  # pragma: no cover - defensive
+                pass
             try:
                 os.unlink(self._body_path(rel_path))
             except FileNotFoundError:
@@ -1097,3 +1118,15 @@ class Repo:
             return os.path.isfile(self._body_path(rel_path))
         except OSError:
             return False
+
+    # -------------------------------------------------------------- handles
+    def set_handle_limit(self, limit: int) -> dict:
+        """Change the process-wide body-read handle cap.
+
+        Returns once the live handle count is already at or below the new cap;
+        in-flight (possibly paused) downloads are not waited for.
+        """
+        return self.budget.set_limit(limit)
+
+    def handle_state(self) -> dict:
+        return self.budget.snapshot()

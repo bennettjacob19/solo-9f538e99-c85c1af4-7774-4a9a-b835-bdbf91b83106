@@ -7,6 +7,9 @@ services:
       - "8000:8000"
     environment:
       ARTIFACT_DATA_DIR: /data
+      # Process-wide cap on concurrently open body-read handles.  Can also be
+      # lowered/raised at runtime from the web UI or /api/handles.
+      ARTIFACT_HANDLE_LIMIT: "32"
       # Set to 1 to make every publish fail its merge write, for rollback drills.
       ARTIFACT_SIMULATE_WRITE_FAILURE: "0"
     volumes:

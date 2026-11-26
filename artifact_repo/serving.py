@@ -1,20 +1,20 @@
 """HTTP range serving over a pinned release.
 
-A reader for one byte range opens *all* body files that intersect that range
-and keeps them open until the range has been streamed.  That makes the
-"maximum number of body files a hot range may open" budget a real runtime
-property rather than a planning abstraction: the number of open handles is
-exactly the number of distinct body files the range touches.
+Reads go through :class:`artifact_repo.budget.BudgetedReader`, so this module
+never holds a body-file handle across a ``yield``.  A response that is paused
+by a slow client owns a small in-memory prefetch buffer (at most 1 MiB) and no
+file handle, which is what lets an operator lower the process-wide handle cap
+while a download is stalled.
 """
 
 from __future__ import annotations
 
 import hashlib
 import re
-from contextlib import ExitStack
 from dataclasses import dataclass, field
 from typing import Iterator
 
+from .budget import BudgetedReader
 from .store import Release, Repo
 
 RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
@@ -41,6 +41,7 @@ class ServeStats:
     length: int = 0
     planned_opens: int = 0
     body_files_opened: int = 0
+    body_opens: int = 0
     bytes_sent: int = 0
     opened_body_ids: list[str] = field(default_factory=list)
 
@@ -51,6 +52,7 @@ class ServeStats:
             "length": self.length,
             "planned_opens": self.planned_opens,
             "body_files_opened": self.body_files_opened,
+            "body_opens": self.body_opens,
             "bytes_sent": self.bytes_sent,
             "opened_body_ids": list(self.opened_body_ids),
         }
@@ -110,45 +112,57 @@ def plan_open_count(release: Release, start: int, length: int) -> int:
     return len({seg.body_id for seg in intersecting_segments(release, start, length)})
 
 
+def _budgeted_path(repo: Repo, body_id: str) -> str:
+    # Cache-friendly and does not itself hold a handle.
+    return repo.body_path_for(body_id)
+
+
 def iter_product_bytes(
     repo: Repo, release: Release, start: int, length: int, stats: ServeStats
 ) -> Iterator[bytes]:
-    """Yield the requested product bytes, holding all intersecting bodies open.
+    """Yield the requested product bytes through the shared handle budget.
 
-    Opening every intersecting body up front and closing them together is
-    what makes the open-file budget enforceable: at the peak of the read the
-    process holds exactly ``plan_open_count`` handles for this range.
+    Handles are acquired only while a body is actually being read.  After at
+    most :data:`artifact_repo.budget.MAX_PREFETCH` bytes the handle is closed
+    and the bytes are yielded from memory, so a client that stops reading does
+    not pin a body-file handle.
     """
     hits = intersecting_segments(release, start, length)
     range_end = start + length
-    handles: dict[str, object] = {}
-    body_of_path: dict[str, str] = {}
-    with ExitStack() as stack:
-        for seg in hits:
-            path = repo.body_path_for(seg.body_id)
-            if path not in handles:
-                handles[path] = stack.enter_context(open(path, "rb"))
-                body_of_path[path] = seg.body_id
-        stats.body_files_opened = len(handles)
-        stats.opened_body_ids = list(body_of_path.values())
-        served = 0
-        for seg in hits:
-            seg_start = max(start, seg.offset)
-            seg_stop = min(range_end, seg.offset + seg.size)
-            take = seg_stop - seg_start
-            if take <= 0:
-                continue
-            fh = handles[repo.body_path_for(seg.body_id)]
-            fh.seek(seg_start - seg.offset)
-            left = take
-            while left > 0:
-                block = fh.read(min(STREAM_CHUNK, left))
-                if not block:
-                    raise OSError(f"正文 {seg.body_id} 在区间内提前结束")
-                stats.bytes_sent += len(block)
-                served += len(block)
-                left -= len(block)
-                yield block
+    budget = repo.budget
+
+    per_body: dict[str, int] = {}
+
+    def note_open(body_id: str) -> None:
+        per_body[body_id] = per_body.get(body_id, 0) + 1
+        stats.body_opens += 1
+        # Publish incrementally so a response interrupted mid-stream still
+        # reports how many bodies it opened before it stopped.
+        stats.body_files_opened = len(per_body)
+        stats.opened_body_ids = list(per_body)
+
+    served = 0
+    for seg in hits:
+        seg_start = max(start, seg.offset)
+        seg_stop = min(range_end, seg.offset + seg.size)
+        take = seg_stop - seg_start
+        if take <= 0:
+            continue
+        path = _budgeted_path(repo, seg.body_id)
+        reader = BudgetedReader(
+            budget, path, seg.body_id, size=seg.size, on_open=note_open
+        )
+        reader.seek(seg_start - seg.offset)
+        left = take
+        while left > 0:
+            block = reader.read(min(STREAM_CHUNK, left))
+            if not block:
+                raise OSError(f"正文 {seg.body_id} 在区间内提前结束")
+            stats.bytes_sent += len(block)
+            served += len(block)
+            left -= len(block)
+            yield block
+
     if served != length:
         raise OSError("发布清单覆盖的字节数少于请求区间")
 

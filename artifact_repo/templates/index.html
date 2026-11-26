@@ -33,6 +33,26 @@
 </p>
 {% endif %}
 
+<h2>正文读取句柄上限</h2>
+<table>
+  <tr><th>当前上限</th><td><strong id="handle-limit">{{ handles.limit }}</strong> 个正文读取句柄</td></tr>
+  <tr><th>当前实际占用</th><td><strong id="handle-inuse">{{ handles.in_use }}</strong> 个</td></tr>
+  <tr><th>每路预读上限</th><td>{{ max_prefetch }} 字节（在内存中，不落盘）</td></tr>
+  <tr><th>累计打开次数 / 调额撤销次数</th><td>{{ handles.total_opens }} / {{ handles.revocations }}</td></tr>
+</table>
+<form method="post" action="{{ url_for('set_handles') }}" class="inline">
+  <label>新上限（{{ min_handle_limit }}–{{ max_handle_limit }}）</label>
+  <input type="number" name="limit" min="{{ min_handle_limit }}" max="{{ max_handle_limit }}" value="{{ handles.limit }}" style="width:8rem">
+  <button type="submit">调整</button>
+</form>
+<form method="post" action="{{ url_for('set_handles') }}" class="inline">
+  <input type="hidden" name="limit" value="1">
+  <button type="submit">降到 1（为同机服务腾句柄）</button>
+</form>
+<p class="hint">成品/分片下载、网页试取、发布校验与合并读入共用这一进程级上限。
+调低时立即撤销超出部分的句柄，实际占用随即降到新上限以内，无需等在途下载结束；
+被撤销的下载在下次需要字节时重新按偏移打开同一正文，继续读完它钉住的发布。</p>
+
 <h2>试取实际 HTTP Range</h2>
 <form method="get" action="{{ url_for('verify') }}">
   <div class="grid">

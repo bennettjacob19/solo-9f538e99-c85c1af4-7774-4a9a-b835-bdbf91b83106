@@ -11,6 +11,9 @@
 <table>
   <tr><th>实际打开正文文件数</th><td><strong id="opened">{{ summary.body_files_opened if summary.body_files_opened is not none else '（未能取回服务端计数）' }}</strong>
     {% if summary.planned_opens is not none %}（按布局计划 {{ summary.planned_opens }}）{% endif %}</td></tr>
+  <tr><th>试取响应实际打开正文的次数</th><td id="bodyopens">{{ summary.body_opens if summary.body_opens is not none else '（未能取回服务端计数）' }}</td></tr>
+  <tr><th>全局打开计数增量（试取期间，可能含并发操作）</th><td id="budgetopens">{{ summary.budget_opens_delta }}</td></tr>
+  <tr><th>试取时的句柄上限</th><td>{{ summary.budget_limit }}</td></tr>
   <tr><th>本次发布新写正文字节数</th><td id="newwrite">{{ summary.release_new_write_bytes }}</td></tr>
   <tr><th>Content-Range</th><td class="mono">{{ summary.content_range }}</td></tr>
   <tr><th>Content-Length</th><td>{{ summary.content_length }}</td></tr>
